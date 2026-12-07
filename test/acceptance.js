@@ -36,10 +36,57 @@ try{
   const current=await f.setClock({},['south','east']);
   const next=(await f.proof(current.round)).proof;
   assert.equal((await f.access(next,'open','after-restart')).outcome,'admitted');
+
+  // Two-level round: general stations plus dedicated, audited precision stations.
+  await f.enroll('fine','station','rack-e',2,true,false);
+  await f.enroll('sharp','station','rack-f',2,true,false);
+  const dual=await f.create({quorum:2,maxWidth:120,precisionQuorum:2,precisionWidth:40});
+  const levelSources=['south','east','fine','sharp'];
+  for(const source of levelSources) await f.challenge(dual,source);
+  for(const source of levelSources){
+    f.advance(3);
+    const item=(await f.req(source,'station/challenges')).find(c=>c.round===dual.id);
+    await f.submit(item);
+  }
+  const dualSeal=await f.seal(dual);
+  assert.equal(dualSeal.estimate.body.precision.available,true);
+  await f.propose('patrol');
+  await f.approve('patrol');
+  await f.propose('sample',{level:'precision'});
+  await f.approve('sample');
+  const patrolDevice=f.edge();
+  const patrolTicket=await patrolDevice.time(dual.id,120);
+  const patrolDecision=await patrolDevice.use('patrol','log-view','patrol-run',patrolTicket.id);
+  assert.equal(patrolDecision.level,'standard');
+  assert.equal(patrolDecision.serviceLevel,'standard');
+  assert.equal(patrolDecision.downgraded,false);
+  const fineDevice=f.edge();
+  const fineTicket=await fineDevice.time(dual.id,40,{level:'precision'});
+  assert.equal(fineTicket.level,'precision');
+  const fineDecision=await fineDevice.use('sample','log-view','fine-run',fineTicket.id);
+  assert.equal(fineDecision.level,'precision');
+  assert.equal(fineDecision.serviceLevel,'precision');
+  // Standard evidence cannot satisfy the precision service even with a fresh standard proof.
+  // A precision-only source going offline leaves the general patrol independently serviceable.
+  await f.disabled('fine');
+  assert.equal((await f.req('watch','rounds/'+dual.id+'/readiness/bench')).levels.standard.eligible,true);
+  const downDevice=f.edge();
+  const downgraded=await downDevice.time(dual.id,120,{level:'precision',acceptDowngrade:true});
+  assert.equal(downgraded.level,'standard');
+  assert.equal(downgraded.downgraded,true);
+  const downgradeDecision=await downDevice.use('patrol','log-view','down-run',downgraded.id);
+  assert.equal(downgradeDecision.level,'standard');
+  // A fresh downgraded proof still cannot be promoted into the precision service.
+  const downDevice2=f.edge();
+  const downgraded2=await downDevice2.time(dual.id,120,{level:'precision',acceptDowngrade:true});
+  assert.equal(downgraded2.level,'standard');
+  await fails(downDevice2.use('sample','log-view','rejected-run',downgraded2.id),409,'PROOF_LEVEL_INSUFFICIENT');
+
   const report=await f.req('audit','integrity');
-  assert.equal(report.state.decisions,3);
+  assert.equal(report.state.decisions,6);
   console.log(JSON.stringify({previousEpoch:estimate.body.epoch,currentEpoch:f.epoch(),
     original:checked.decision.outcome,boundary:'uncertain_overlap',historical:checked.status,
+    levels:{patrol:patrolDecision.level,fine:fineDecision.level,downgraded:downgradeDecision.level},
     ledger:report},null,2));
 }finally{
   await cleanup();

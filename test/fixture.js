@@ -49,14 +49,19 @@ export async function fixture(t){
   for(const [id,role] of [['watch','operator'],['review','reviewer'],['audit','auditor']]){
     tokens[id]=(await req('admin','staff','POST',{id,role})).token;
   }
-  async function enroll(id,kind,domain,precision=2){
+  async function enroll(id,kind,domain,precision=2,precisionQualified=false,standardEligible=true){
     const key=keys();
     const publicKey=encodePublic(key);
-    const body={id,kind,publicKey,...(kind==='station'?{domain,maxError:precision}:{})};
+    const stationFields=kind==='station'
+      ?{domain,maxError:precision,...(standardEligible?{}:{standardEligible:false})}:{};
+    const body={id,kind,publicKey,...stationFields};
     const result=await req('admin','endpoints','POST',body);
     tokens[id]=result.token;
     endpoints[id]={key,publicKey};
-    if(kind==='station')roster.set(id,{publicKey,domain,maxError:precision});
+    if(kind==='station'){
+      roster.set(id,{publicKey,domain,maxError:precision,precisionQualified,standardEligible});
+      if(precisionQualified) await req('admin','endpoints/'+id+'/qualify','POST');
+    }
     return result;
   }
   for(const [id,domain] of [['north','rack-a'],['south','rack-b'],['east','rack-c']]){
@@ -73,6 +78,8 @@ export async function fixture(t){
   const submit=(target,utc,error)=>req(target.station,'station/readings','POST',reading(target,utc,error));
   const seal=round=>req('watch','rounds/'+round.id+'/seal','POST');
   const disabled=name=>req('admin','endpoints/'+name+'/disable','POST');
+  const qualify=name=>req('admin','endpoints/'+name+'/qualify','POST');
+  const disqualify=name=>req('admin','endpoints/'+name+'/disqualify','POST');
   async function setClock(changes={},sources=['north','south']){
     const round=await create(changes);
     const samples=[];
@@ -84,13 +91,22 @@ export async function fixture(t){
     const result=await seal(round);
     return {round,result,samples};
   }
-  const requestProof=(round,name='bench',nonce=randomId(),maxWidth=70)=>
-    signed(endpoints[name].key,'proof-request',{terminal:name,round:round.id,nonce,maxWidth});
-  const proof=(round,name='bench',nonce,maxWidth)=>
-    req(name,'terminal/proofs','POST',requestProof(round,name,nonce,maxWidth));
-  const propose=(name='reading',range={},device='bench')=>req('watch','exercises','POST',{
-    id:name,terminal:device,service:'log-view',starts:base+tick-200,ends:base+tick+200,...range
-  });
+  const requestProof=(round,name='bench',nonce=randomId(),maxWidth=70,opts={})=>{
+    const body={terminal:name,round:round.id,nonce,maxWidth};
+    if(opts.level){
+      body.level=opts.level;
+      if(opts.level==='precision') body.acceptDowngrade=opts.acceptDowngrade===true;
+    }
+    return signed(endpoints[name].key,'proof-request',body);
+  };
+  const proof=(round,name='bench',nonce,maxWidth,opts)=>
+    req(name,'terminal/proofs','POST',requestProof(round,name,nonce,maxWidth,opts));
+  const propose=(name='reading',range={},device='bench')=>{
+    const body={id:name,terminal:device,service:'log-view',starts:base+tick-200,ends:base+tick+200};
+    if(range.level) body.level=range.level;
+    Object.assign(body,range);
+    return req('watch','exercises','POST',body);
+  };
   const approve=id=>req('review','exercises/'+id+'/approve','POST');
   const requestAccess=(proof,exercise='reading',request='run-a',name='bench',service='log-view')=>
     signed(endpoints[name].key,'exercise-access',{exercise,service,request,proof});
@@ -113,7 +129,8 @@ export async function fixture(t){
     return entries;
   };
   return {root,location,admin,auditSecret,authority,authorityPublic,base,tokens,endpoints,roster,enroll,
-    req,link,create,challenge,reading,submit,seal,disabled,setClock,requestProof,proof,propose,approve,
+    req,link,create,challenge,reading,submit,seal,disabled,qualify,disqualify,setClock,requestProof,proof,
+    propose,approve,
     requestAccess,access,edge,stationClient,audit,
     operator:()=>roundOperator(link('watch')),tick:()=>tick,advance:time=>{tick+=time;},
     stop:()=>service.close(),address:()=>service.url,epoch:()=>service.epoch,

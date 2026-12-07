@@ -14,7 +14,10 @@ CREATE TABLE endpoints(
   token TEXT UNIQUE NOT NULL,
   enrolled INTEGER NOT NULL,
   disabled INTEGER,
-  max_error INTEGER
+  max_error INTEGER,
+  precision_qualified INTEGER,
+  qualified_at INTEGER,
+  standard_eligible INTEGER NOT NULL DEFAULT 1
 ) STRICT;
 CREATE TABLE epochs(
   id INTEGER PRIMARY KEY,
@@ -28,6 +31,8 @@ CREATE TABLE rounds(
   quorum INTEGER NOT NULL,
   max_rtt INTEGER NOT NULL,
   max_width INTEGER NOT NULL,
+  precision_quorum INTEGER,
+  precision_width INTEGER,
   state TEXT NOT NULL CHECK(state IN ('collecting','sealed','rejected'))
 ) STRICT;
 CREATE TABLE challenges(
@@ -54,6 +59,8 @@ CREATE TABLE estimates(
   digest TEXT UNIQUE NOT NULL,
   low INTEGER NOT NULL,
   high INTEGER NOT NULL,
+  precision_low INTEGER,
+  precision_high INTEGER,
   sealed INTEGER NOT NULL,
   expires INTEGER NOT NULL
 ) STRICT;
@@ -63,6 +70,8 @@ CREATE TABLE time_proofs(
   terminal TEXT NOT NULL REFERENCES endpoints(id),
   nonce TEXT UNIQUE NOT NULL,
   envelope TEXT NOT NULL,
+  level TEXT NOT NULL CHECK(level IN ('standard','precision')),
+  downgraded INTEGER NOT NULL DEFAULT 0,
   issued INTEGER NOT NULL,
   expires INTEGER NOT NULL
 ) STRICT;
@@ -72,6 +81,7 @@ CREATE TABLE exercises(
   service TEXT NOT NULL,
   starts INTEGER NOT NULL,
   ends INTEGER NOT NULL,
+  level TEXT NOT NULL DEFAULT 'standard' CHECK(level IN ('standard','precision')),
   author TEXT NOT NULL REFERENCES staff(id),
   approved_by TEXT REFERENCES staff(id),
   revoked_by TEXT REFERENCES staff(id),
@@ -97,5 +107,5 @@ CREATE TABLE ledger(
   previous TEXT NOT NULL,
   mac TEXT NOT NULL UNIQUE
 ) STRICT;
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 `;

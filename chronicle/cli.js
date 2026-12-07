@@ -49,9 +49,11 @@ async function run([action,...args]){
   }
   must(action==='admit',422,'UNKNOWN_ACTION');
   requireArgs(args,1);
-  const input=shape(await json(args[0]),['id','authority','round','maxWidth','exercise','service','request']);
+  const input=shape(await json(args[0]),['id','authority','round','maxWidth','exercise','service','request'],
+    ['level','acceptDowngrade']);
   const device=terminal({client,key:await keyFile(),id:input.id,authority:input.authority,clock:ticks});
-  const proof=await device.time(input.round,input.maxWidth);
+  const proof=await device.time(input.round,input.maxWidth,
+    {level:input.level,acceptDowngrade:input.acceptDowngrade});
   return device.use(input.exercise,input.service,input.request,proof.id);
 }
 run(process.argv.slice(2)).then(result=>console.log(JSON.stringify(result,null,2))).catch(error=>{

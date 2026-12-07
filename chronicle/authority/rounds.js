@@ -10,20 +10,37 @@ export function roundRow(db,id) {
 
 function roundView(row) {
   return {id:row.id,epoch:row.epoch,state:row.state,created:row.created,expires:row.expires,
-    quorum:row.quorum,maxRtt:row.max_rtt,maxWidth:row.max_width};
+    quorum:row.quorum,maxRtt:row.max_rtt,maxWidth:row.max_width,
+    precisionQuorum:row.precision_quorum,precisionWidth:row.precision_width,
+    levels:{standard:{quorum:row.quorum,maxWidth:row.max_width},
+      ...(row.precision_quorum===null?{}:{precision:{quorum:row.precision_quorum,maxWidth:row.precision_width}})}};
 }
 
 export function createRound(ctx,actor,input,at) {
   const { db, auditKey } = ctx;
-  shape(input,['quorum','windowMs','maxRtt','maxWidth']);
+  must(input && typeof input==='object' && !Array.isArray(input),422,'OBJECT_EXPECTED');
+  const allowed=['quorum','windowMs','maxRtt','maxWidth','precisionQuorum','precisionWidth'];
+  for(const name of Object.keys(input)) must(allowed.includes(name),422,'FIELD_UNEXPECTED',{field:name});
+  for(const name of ['quorum','windowMs','maxRtt','maxWidth'])
+    must(Object.hasOwn(input,name),422,'FIELD_MISSING',{field:name});
   const maxRtt = numeric(input.maxRtt,'maxRtt',10,5000);
   const window = numeric(input.windowMs,'windowMs',maxRtt,30000);
   const quorum = numeric(input.quorum,'quorum',2,9);
   const width = numeric(input.maxWidth,'maxWidth',10,20000);
+  let precisionQuorum=null;
+  let precisionWidth=null;
+  must((input.precisionQuorum===undefined)===(input.precisionWidth===undefined),
+    422,'PRECISION_LIMITS_PAIR_REQUIRED');
+  if(input.precisionQuorum!==undefined){
+    precisionQuorum=numeric(input.precisionQuorum,'precisionQuorum',2,9);
+    precisionWidth=numeric(input.precisionWidth,'precisionWidth',10,20000);
+  }
   const id = randomId();
-  db.write("INSERT INTO rounds VALUES (?,?,?,?,?,?,?,'collecting')",
-    id,db.epoch,at,at+window,quorum,maxRtt,width);
-  log(db,auditKey,at,actor.id,'round.created',id,{quorum,maxRtt,width,window});
+  db.write(`INSERT INTO rounds(id,epoch,created,expires,quorum,max_rtt,max_width,precision_quorum,precision_width,state)
+    VALUES (?,?,?,?,?,?,?,?,?,'collecting')`,
+    id,db.epoch,at,at+window,quorum,maxRtt,width,precisionQuorum,precisionWidth);
+  log(db,auditKey,at,actor.id,'round.created',id,
+    {quorum,maxRtt,width,window,precisionQuorum,precisionWidth});
   return roundView(roundRow(db,id));
 }
 
@@ -105,11 +122,28 @@ export function collect(ctx,actor,input,at) {
 }
 
 export function usableSamples(db,round) {
-  return db.rows(`SELECT c.station,c.domain,c.sent,e.disabled,r.* FROM readings r JOIN challenges c
+  return db.rows(`SELECT c.station,c.domain,c.sent,e.disabled,e.precision_qualified,e.standard_eligible,r.*
+    FROM readings r JOIN challenges c
     ON c.challenge=r.challenge JOIN endpoints e ON e.id=c.station WHERE c.round=? AND e.disabled IS NULL
     ORDER BY c.station`,round);
 }
 
+function forwardedIntervals(samples,at) {
+  return samples.map(item=>forward({lower:item.low,upper:item.high},elapsed(item.received,at)));
+}
+
+function levelEnvelope(samples,quorum,maxWidth,at) {
+  if(quorum===null) return {configured:false};
+  const result=quorumEnvelope(forwardedIntervals(samples,at),quorum,maxWidth);
+  return {configured:true,...result};
+}
+
+function evidenceView(sample) {
+  return {station:sample.station,domain:sample.domain,digest:sample.digest,
+    sent:sample.sent,received:sample.received,
+    precisionQualified:sample.precision_qualified!==null,
+    standardEligible:sample.standard_eligible===1};
+}
 export function closeRound(ctx,actor,id,at) {
   const {db,auditKey,authority}=ctx;
   const row=roundRow(db,id);
@@ -117,34 +151,52 @@ export function closeRound(ctx,actor,id,at) {
   if (old) return {estimate:JSON.parse(old.envelope),repeated:true};
   live(db,row,at);
   const samples=usableSamples(db,id);
-  const intervals=samples.map(item=>forward({lower:item.low,upper:item.high},elapsed(item.received,at)));
-  const result=quorumEnvelope(intervals,row.quorum,row.max_width);
-  if (!result.ok) {
+  // General and precision evidence pools are independently sourced. A station dedicated to
+  // precision (standardEligible=false) never widens or votes in the general envelope.
+  const standardSamples=samples.filter(item=>item.standard_eligible===1);
+  const precisionSamples=samples.filter(item=>item.precision_qualified!==null);
+  const standard=levelEnvelope(standardSamples,row.quorum,row.max_width,at);
+  const precision=levelEnvelope(precisionSamples,row.precision_quorum,row.precision_width,at);
+  if (!standard.ok) {
     db.write("UPDATE rounds SET state='rejected' WHERE id=?",id);
-    log(db,auditKey,at,actor.id,'round.rejected',id,{reason:result.reason,highest:result.highest});
-    return {state:'rejected',reason:result.reason,highest:result.highest};
+    log(db,auditKey,at,actor.id,'round.rejected',id,{reason:standard.reason,highest:standard.highest});
+    return {state:'rejected',reason:standard.reason,highest:standard.highest};
   }
-  const body={round:id,epoch:db.epoch,lower:result.lower,upper:result.upper,
+  const precisionBlock=precision.configured
+    ? {quorum:row.precision_quorum,maxWidth:row.precision_width,
+       available:precision.ok,reason:precision.ok?null:precision.reason,
+       lower:precision.ok?precision.lower:null,upper:precision.ok?precision.upper:null,
+       highest:precision.highest,
+       evidence:precision.ok?precisionSamples.map(evidenceView):[]}
+    : null;
+  const body={round:id,epoch:db.epoch,lower:standard.lower,upper:standard.upper,
     quorum:row.quorum,maxRtt:row.max_rtt,maxWidth:row.max_width,sealedAt:at,roundEndsAt:row.expires,
-    evidence:samples.map(sample=>({station:sample.station,domain:sample.domain,digest:sample.digest,
-      sent:sample.sent,received:sample.received}))};
+    evidence:standardSamples.map(evidenceView),precision:precisionBlock};
   const estimate=signed(authority,'estimate',body);
   const digest=commitment(estimate);
-  db.write('INSERT INTO estimates VALUES (?,?,?,?,?,?,?)',
-    id,canonical(estimate),digest,result.lower,result.upper,at,at+15000);
+  db.write(`INSERT INTO estimates(round,envelope,digest,low,high,precision_low,precision_high,sealed,expires)
+    VALUES (?,?,?,?,?,?,?,?,?)`,
+    id,canonical(estimate),digest,standard.lower,standard.upper,
+    precision.ok?precision.lower:null,precision.ok?precision.upper:null,at,at+15000);
   db.write("UPDATE rounds SET state='sealed' WHERE id=?",id);
-  log(db,auditKey,at,actor.id,'round.sealed',id,{digest,quorum:row.quorum,sources:samples.length});
+  log(db,auditKey,at,actor.id,'round.sealed',id,{
+    digest,quorum:row.quorum,sources:samples.length,
+    precisionAvailable:precision.configured?precision.ok:null,
+    precisionSources:precisionSamples.length});
   return {estimate,repeated:false};
 }
 
 export function roundStatus(db,id) {
   const round=roundRow(db,id);
-  const inputs=db.rows(`SELECT c.station,c.domain,c.sent,r.received,r.digest,e.disabled FROM challenges c
+  const inputs=db.rows(`SELECT c.station,c.domain,c.sent,r.received,r.digest,e.disabled,e.precision_qualified,e.standard_eligible
+    FROM challenges c
     JOIN endpoints e ON e.id=c.station LEFT JOIN readings r ON r.challenge=c.challenge
     WHERE c.round=? ORDER BY c.station`,id);
   const sealed=db.one('SELECT envelope FROM estimates WHERE round=?',id);
   return {...roundView(round),inputs:inputs.map(item=>({
     station:item.station,domain:item.domain,answered:item.digest!==null,digest:item.digest,
-    roundTrip:item.received===null?null:item.received-item.sent,disabled:item.disabled!==null
+    roundTrip:item.received===null?null:item.received-item.sent,disabled:item.disabled!==null,
+    precisionQualified:item.precision_qualified!==null,
+    standardEligible:item.standard_eligible===1
   })),estimate:sealed?JSON.parse(sealed.envelope):null};
 }

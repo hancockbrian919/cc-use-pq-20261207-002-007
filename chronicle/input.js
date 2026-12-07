@@ -13,7 +13,8 @@ export function must(condition, status, code, detail) {
 export function shape(value, required, optional = []) {
   must(value && typeof value === 'object' && !Array.isArray(value), 422, 'OBJECT_EXPECTED');
   for (const name of Object.keys(value)) {
-    must(required.includes(name) || optional.includes(name), 422, 'FIELD_UNEXPECTED', { field: name });
+    must(value[name] !== undefined &&
+      (required.includes(name) || optional.includes(name)), 422, 'FIELD_UNEXPECTED', { field: name });
   }
   for (const name of required) {
     must(Object.hasOwn(value, name), 422, 'FIELD_MISSING', { field: name });
@@ -51,5 +52,12 @@ export function text(value, field) {
 
 export function existing(value, status, code) {
   must(value, status, code);
+  return value;
+}
+
+export const levels = Object.freeze(['standard','precision']);
+
+export function level(value, field = 'level') {
+  must(typeof value === 'string' && levels.includes(value), 422, 'INVALID_LEVEL', { field });
   return value;
 }

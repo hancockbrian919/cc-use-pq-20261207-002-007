@@ -1,4 +1,4 @@
-import { staff,enroll,disable,activeRoster } from '../authority/registry.js';
+import { staff,enroll,disable,activeRoster,qualifyStation,disqualifyStation } from '../authority/registry.js';
 import { collect,closeRound,createRound,issueChallenge,roundStatus,stationChallenges } from '../authority/rounds.js';
 import { issueProof } from '../authority/proofs.js';
 import { accessHistory,approve,exerciseStatus,propose,requestAccess,revoke } from '../authority/exercises.js';
@@ -28,6 +28,8 @@ export function routes(ctx) {
     route('POST','/staff',['admin'],({actor,body,at})=>staff(ctx,actor,body,at),{json:true}),
     route('POST','/endpoints',['admin'],({actor,body,at})=>enroll(ctx,actor,body,at),{json:true}),
     route('POST','/endpoints/'+id+'/disable',['admin'],({actor,args:[name],at})=>disable(ctx,actor,name,at)),
+    route('POST','/endpoints/'+id+'/qualify',['admin'],({actor,args:[name],at})=>qualifyStation(ctx,actor,name,at)),
+    route('POST','/endpoints/'+id+'/disqualify',['admin'],({actor,args:[name],at})=>disqualifyStation(ctx,actor,name,at)),
     route('GET','/endpoints',managers,()=>activeRoster(ctx.db)),
     route('GET','/rounds',managers,({url,at})=>
       recentRounds(ctx.db,at,param(url,'limit',50),param(url,'epoch',0)),{query:['limit','epoch']}),
